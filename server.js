@@ -5577,6 +5577,7 @@ app.get("/api/store/apps", auth, async (req,res)=>{
     const list = catalog.map(app => ({
       ...app,
       composeYaml: undefined, // pas besoin côté liste, alourdit la réponse
+      seedFiles: undefined,
       installed: fs.existsSync(path.join(storeDir(app.id), "docker-compose.yml")),
       hasPersistentData: appUsesPersistentData(app),
       hasMediaFolder: appHasMediaFolder(app),
@@ -5661,6 +5662,15 @@ app.post("/api/store/apps/:id/install", auth, async(req,res)=>{
     // apps umbrel.
     const bindMountPaths = [...composeYaml.matchAll(/^\s*-\s+(\/srv\/volumes\/\S+?):/gm)].map(m => m[1]);
     for (const p of bindMountPaths) fs.mkdirSync(p, {recursive:true});
+    // Fichiers que le catalogue dépose à l'installation (champ "seedFiles", ex. un script d'initialisation monté dans
+    // le conteneur) : chemin relatif au dossier de données de l'app, jamais en dehors.
+    for (const sf of app_.seedFiles || []) {
+      const root = path.resolve(dataDir), target = path.resolve(root, sf.path);
+      if (!target.startsWith(root + path.sep)) continue;
+      fs.mkdirSync(path.dirname(target), {recursive:true});
+      fs.writeFileSync(target, sf.content);
+      fs.chmodSync(target, sf.mode ?? 0o644);
+    }
     await execAsync(`chown -R 1000:1000 ${sh(dataDir)}`).catch(()=>{});
     const generated = generateSecrets(app_.secretVars);
     if (app_.urlVars?.length) {
