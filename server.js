@@ -5129,7 +5129,8 @@ function appUsesPersistentData(app_) { return app_.composeYaml.includes(catalogA
 // Téléchargements du volume 1 pour lire les films/séries/musiques. L'assistant permet de le remplacer par
 // n'importe quel dossier d'un volume (champ "mediaDir"). Le dossier choisi n'est jamais supprimé à la désinstallation.
 const CATALOG_MEDIA_PREFIX = "/srv/volumes/volume1/Téléchargements";
-function appHasMediaFolder(app_) { return app_.category === "media" && app_.composeYaml.includes(`- ${CATALOG_MEDIA_PREFIX}:`); }
+// Les téléchargeurs (JDownloader…) déclarent "downloadFolder": true : même champ, mais libellé "Dossier de téléchargement".
+function appHasMediaFolder(app_) { return (app_.category === "media" || app_.downloadFolder === true) && app_.composeYaml.includes(`- ${CATALOG_MEDIA_PREFIX}:`); }
 
 // ── Applications "natives" du Magasin (installées sur le système, hors Docker) ──
 // Le catalogue umbrel ne contient que des apps Docker. Certaines apps (ex. AMP

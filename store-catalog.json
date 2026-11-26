@@ -6946,5 +6946,29 @@
     "composeYaml": "services:\n  server:\n    image: lscr.io/linuxserver/sonarr:latest\n    restart: on-failure\n    environment:\n      - PUID=1000\n      - PGID=1000\n      - TZ=Europe/Paris\n    volumes:\n      - /srv/volumes/volume1/AppData/sonarr/config:/config\n      - /srv/volumes/volume1/Téléchargements:/downloads\n    ports:\n      - 8989:8989\n",
     "needsReview": [],
     "excluded": false
+  },
+  {
+    "id": "jdownloader",
+    "name": "JDownloader",
+    "tagline": "Gestionnaire de téléchargements",
+    "description": "JDownloader télécharge vos fichiers depuis les sites d'hébergement : liens multiples, reprise des téléchargements interrompus, extraction automatique des archives, reconnaissance des liens copiés dans le presse-papiers.\n\nL'application tourne dans un conteneur et s'utilise depuis son interface web (port 5800). Ses fichiers sont enregistrés dans le dossier de téléchargement choisi à l'installation (monté dans le conteneur sous /output).\n\nL'interface web n'est pas protégée par un mot de passe : toute personne de votre réseau local qui connaît l'adresse peut l'utiliser. Vous pouvez aussi relier JDownloader à un compte MyJDownloader depuis ses réglages pour le piloter à distance.",
+    "category": "networking",
+    "version": "latest",
+    "developer": "AppWork GmbH",
+    "website": "https://jdownloader.org/",
+    "repo": "https://github.com/jlesage/docker-jdownloader-2",
+    "icon": "https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/jdownloader2.png",
+    "gallery": [
+      "https://raw.githubusercontent.com/IceWhaleTech/CasaOS-AppStore/main/Apps/JDownloader2/screenshot-1.jpg",
+      "https://raw.githubusercontent.com/IceWhaleTech/CasaOS-AppStore/main/Apps/JDownloader2/screenshot-2.jpg"
+    ],
+    "hostPorts": [
+      5800
+    ],
+    "usesHostNetwork": false,
+    "composeYaml": "services:\n  server:\n    image: jlesage/jdownloader-2:latest\n    restart: on-failure\n    environment:\n      - USER_ID=1000\n      - GROUP_ID=1000\n      - TZ=Europe/Paris\n    volumes:\n      - /srv/volumes/volume1/AppData/jdownloader/config:/config\n      - /srv/volumes/volume1/Téléchargements:/output\n    ports:\n      - 5800:5800\n",
+    "needsReview": [],
+    "excluded": false,
+    "downloadFolder": true
   }
 ]
