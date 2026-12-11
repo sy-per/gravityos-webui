@@ -143,7 +143,8 @@
     "usesHostNetwork": false,
     "composeYaml": "services:\n  server:\n    image: linuxserver/jellyfin:10.11.11@sha256:c123ef2f82195e377d8ca3df275f13f9dfa5c6e61b195958662b42b5e54362ab\n    restart: on-failure\n    hostname: ${DEVICE_HOSTNAME}\n    environment:\n      - PUID=1000\n      - PGID=1000\n    volumes:\n      - /srv/volumes/volume1/AppData/jellyfin/data/config:/config\n      - /srv/volumes/volume1/Téléchargements:/downloads\n    ports:\n      - 7359:7359/udp\n      - 8096:8096\n",
     "needsReview": [],
-    "excluded": false
+    "excluded": false,
+    "gpuAccel": true
   },
   {
     "id": "qbittorrent",

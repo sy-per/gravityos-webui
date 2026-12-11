@@ -5129,6 +5129,13 @@ function appUsesPersistentData(app_) { return app_.composeYaml.includes(catalogA
 // Téléchargements du volume 1 pour lire les films/séries/musiques. L'assistant permet de le remplacer par
 // n'importe quel dossier d'un volume (champ "mediaDir"). Le dossier choisi n'est jamais supprimé à la désinstallation.
 const CATALOG_MEDIA_PREFIX = "/srv/volumes/volume1/Téléchargements";
+// Accélération matérielle (transcodage vidéo) : les apps qui déclarent "gpuAccel": true (Jellyfin…) reçoivent le GPU du NAS
+// (/dev/dri : Intel Quick Sync / VAAPI, AMD) à l'installation, uniquement s'il existe — sans GPU, Docker refuserait de démarrer le
+// conteneur. Les images LinuxServer ajoutent elles-mêmes l'utilisateur de l'app au groupe propriétaire du périphérique.
+function withGpuDevices(composeYaml, hasDri = fs.existsSync("/dev/dri")) {
+  if (!hasDri || composeYaml.includes("/dev/dri")) return composeYaml;
+  return composeYaml.replace(/^( {4})image:.*\n/m, (line, indent) => `${line}${indent}devices:\n${indent}  - /dev/dri:/dev/dri\n`);
+}
 // Les téléchargeurs (JDownloader…) déclarent "downloadFolder": true : même champ, mais libellé "Dossier de téléchargement".
 function appHasMediaFolder(app_) { return (app_.category === "media" || app_.downloadFolder === true) && app_.composeYaml.includes(`- ${CATALOG_MEDIA_PREFIX}:`); }
 
@@ -5642,6 +5649,7 @@ app.post("/api/store/apps/:id/install", auth, async(req,res)=>{
     let composeYaml = app_.composeYaml;
     if (mediaDir) composeYaml = composeYaml.split(CATALOG_MEDIA_PREFIX).join(mediaDir);
     composeYaml = composeYaml.split(catalogAppDataPrefix(id)).join(dataDir);
+    if (app_.gpuAccel) composeYaml = withGpuDevices(composeYaml);
     fs.writeFileSync(path.join(dir, "docker-compose.yml"), composeYaml);
     // Beaucoup d'apps du catalogue (héritées d'umbrel-apps) font tourner un
     // service avec "user: 1000:1000" sur un volume bind-mount sous
