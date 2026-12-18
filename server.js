@@ -7485,6 +7485,7 @@ app.get("/api/terminal/test", auth, (req,res) => {
 // Réglages dans Paramètres > Home Assistant ; identifiants stockés dans /etc/gravity/mqtt.json (jamais dans le dépôt,
 // qui est public). Toute la logique est dans ha-mqtt.js / mqtt-lite.js : si ces fichiers manquent ou plantent, le reste de
 // la WebUI continue de fonctionner (les routes répondent alors 503).
+const haExitedCache = new Map(); // conteneur terminé (code 0) → est-ce une tâche d'initialisation ?
 let haMqtt = null;
 try {
   let haVersion = "";
@@ -7496,11 +7497,72 @@ try {
       si,
       getVolumesList,
       raidNames: raidNameMap,
-      countDocker: async () => { if (!docker) throw new Error("Docker indisponible"); return (await docker.listContainers()).length; },
-      countRunningVms: async () => {
-        if (isLive()) return null;
-        const raw = await virsh("list --state-running --name");
-        return raw.split("\n").map(l => l.trim()).filter(Boolean).length;
+      // Stacks (projets Compose) et conteneurs autonomes avec leur état. Une stack dont certains conteneurs sont arrêtés est
+      // « dégradé ». Un conteneur terminé normalement (code 0) sans politique de redémarrage est une tâche d'initialisation
+      // (ex. un « setup » de stack), pas une panne : il n'est pas compté.
+      listStacks: async () => {
+        if (!docker) return [];
+        const cs = await docker.listContainers({ all: true });
+        const managed = new Map(allStacks().map(s => [s.name.toLowerCase(), s.name]));
+        const catalog = new Map(loadStoreCatalog().map(a => ["store-" + a.id, a.name]));
+        const groups = new Map();
+        for (const c of cs) {
+          const project = c.Labels?.["com.docker.compose.project"];
+          const key = project ? "p:" + project.toLowerCase() : "c:" + c.Id;
+          if (!groups.has(key)) groups.set(key, { project, list: [] });
+          groups.get(key).list.push(c);
+        }
+        const out = [];
+        for (const g of groups.values()) {
+          let running = 0, total = 0, restarting = 0;
+          for (const c of g.list) {
+            if (c.State === "running") { running++; total++; continue; }
+            if (c.State === "restarting") { restarting++; total++; continue; }
+            if (/^Exited \(0\)/.test(c.Status || "")) {
+              const ck = c.Id + c.Status;
+              if (!haExitedCache.has(ck)) {
+                const info = await docker.getContainer(c.Id).inspect().catch(() => null);
+                const policy = info?.HostConfig?.RestartPolicy?.Name;
+                haExitedCache.set(ck, !policy || policy === "no");
+                if (haExitedCache.size > 500) haExitedCache.clear();
+              }
+              if (haExitedCache.get(ck)) continue;
+            }
+            total++;
+          }
+          const state = running === 0 && restarting === 0 ? "arrêté" : running === total ? "en marche" : "dégradé";
+          if (g.project) {
+            const dirName = managed.get(g.project.toLowerCase());
+            out.push({ kind: "stack", label: catalog.get(g.project) || g.project, state, running, total, ref: dirName ? { type: "compose", name: dirName } : null });
+          } else {
+            const c = g.list[0];
+            out.push({ kind: "container", label: c.Names[0]?.replace("/", "") || c.Id.slice(0, 12), state, running, total, ref: { type: "container", id: c.Id } });
+          }
+        }
+        return out;
+      },
+      // Mêmes commandes que les boutons Démarrer / Arrêter de l'application Docker (stack : compose up -d / stop)
+      stackAction: async (ref, action) => {
+        if (!ref) throw new Error("élément non commandable");
+        if (ref.type === "container") {
+          const c = docker.getContainer(ref.id);
+          try { if (action === "start") await c.start(); else await c.stop(); } catch (e) { if (e.statusCode !== 304) throw e; }
+          return;
+        }
+        const dir = stackDir(ref.name);
+        if (!fs.existsSync(path.join(dir, "docker-compose.yml"))) throw new Error("stack introuvable");
+        const cmd = action === "start" ? composeUpCmd(dir, "up -d", retagPinnedImagesForDir(dir)) : `cd ${sh(dir)} && ${composeCmd()} stop 2>&1`;
+        await execLimited(cmd, 10 * 60 * 1000);
+      },
+      listVms: async () => {
+        if (isLive()) return [];
+        const raw = await virsh("list --all");
+        return raw.split("\n").slice(2).filter(Boolean).map(l => { const p = l.trim().split(/\s{2,}/); return { name: p[1], state: p[2] }; }).filter(v => v.name);
+      },
+      // Mêmes commandes que l'application Machines virtuelles : démarrer (ou reprendre si en pause) / arrêt propre (ACPI)
+      vmAction: async (name, action, state) => {
+        if (action === "start") await virsh(`${/paused|pmsuspended/i.test(state || "") ? "resume" : "start"} ${sh(name)}`);
+        else await virsh(`shutdown ${sh(name)}`);
       },
       // Disques physiques (hors zram/loop/CD…) et leur état SMART — sans réveiller un disque en veille (-n standby)
       listDisks: async () => (await lsblkTree())

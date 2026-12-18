@@ -1,13 +1,13 @@
 "use strict";
 // Client MQTT 3.1.1 minimal, sans dépendance (le dépôt est public et l'installation se met à jour par git : pas de
 // paquet npm de plus à installer). Gère : CONNECT (identifiant/mot de passe, message de dernière volonté), PUBLISH
-// QoS 0/1 avec retain, PINGREQ/PINGRESP, DISCONNECT, TLS. Pas d'abonnement : GravityOS ne fait que publier.
+// QoS 0/1 avec retain, SUBSCRIBE (réception des commandes On/Off, QoS 0), PINGREQ/PINGRESP, DISCONNECT, TLS.
 // Aucune fonction ne lève d'exception vers l'appelant : les erreurs réseau sortent par l'événement "close" / un rejet de connect().
 const net = require("net");
 const tls = require("tls");
 const { EventEmitter } = require("events");
 
-const T = { CONNECT: 1, CONNACK: 2, PUBLISH: 3, PUBACK: 4, PINGREQ: 12, PINGRESP: 13, DISCONNECT: 14 };
+const T = { CONNECT: 1, CONNACK: 2, PUBLISH: 3, PUBACK: 4, SUBSCRIBE: 8, SUBACK: 9, PINGREQ: 12, PINGRESP: 13, DISCONNECT: 14 };
 
 const CONNACK_ERRORS = {
   1: "version du protocole refusée par le broker",
@@ -147,8 +147,18 @@ class MqttClient extends EventEmitter {
         else { const e = new Error(CONNACK_ERRORS[code] || `connexion refusée par le broker (code ${code})`); e.code = "CONNACK_" + code; e.fatal = code === 4 || code === 5; fail(e); }
       } else if (type === T.PINGRESP) {
         clearTimeout(this._pongTimer); this._pongTimer = null;
+      } else if (type === T.PUBLISH) {
+        // Message reçu (commandes) : topic, [identifiant de paquet si QoS > 0], charge utile
+        try {
+          const qos = (first >> 1) & 3, retain = !!(first & 1);
+          const tl = body.readUInt16BE(0);
+          const topic = body.subarray(2, 2 + tl).toString("utf8");
+          let p = 2 + tl;
+          if (qos > 0) { this._write(Buffer.from([T.PUBACK << 4, 2, body[p], body[p + 1]])); p += 2; }
+          this.emit("message", topic, body.subarray(p), { retain, qos });
+        } catch { /* paquet mal formé ou écouteur en erreur : on ignore, la connexion continue */ }
       }
-      // PUBACK, SUBACK… : ignorés (aucun abonnement, QoS 1 sans suivi)
+      // PUBACK, SUBACK… : ignorés (QoS 1 sans suivi)
     }
   }
 
@@ -189,6 +199,15 @@ class MqttClient extends EventEmitter {
       if (q) { const id = Buffer.alloc(2); id.writeUInt16BE(this._nextId); this._nextId = (this._nextId % 65535) + 1; parts.push(id); }
       parts.push(Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), "utf8"));
       return this._write(packet(T.PUBLISH, (q << 1) | (retain ? 1 : 0), Buffer.concat(parts)));
+    } catch { return false; }
+  }
+
+  /** Abonnement à un filtre de topics (QoS 0). Les messages reçus sortent par l'événement "message". */
+  subscribe(filter) {
+    if (!this.connected) return false;
+    try {
+      const id = Buffer.alloc(2); id.writeUInt16BE(this._nextId); this._nextId = (this._nextId % 65535) + 1;
+      return this._write(packet(T.SUBSCRIBE, 2, Buffer.concat([id, str(filter), Buffer.from([0])])));
     } catch { return false; }
   }
 

@@ -16,7 +16,7 @@ const { MqttClient, explainError } = require("./mqtt-lite.js");
 
 const DEFAULTS = {
   enabled: false, host: "", port: 1883, username: "", password: "",
-  tls: false, tlsInsecure: false,
+  tls: false, tlsInsecure: false, allowControl: false,
   baseTopic: "gravityos", discoveryPrefix: "homeassistant", intervalSec: 30,
 };
 const SLOW_DISK_MS = 5 * 60 * 1000;      // santé / température des disques (SMART)
@@ -28,6 +28,23 @@ function slug(s, sep = "_") {
   return trimmed || "x";
 }
 const round = (n, d = 1) => (typeof n === "number" && isFinite(n) ? Math.round(n * 10 ** d) / 10 ** d : null);
+
+// Valeurs affichées dans Home Assistant (capteurs « enum ») : en français, comme l'interface de Gravity
+const RAID_FR = { ok: "ok", degraded: "dégradé", rebuilding: "reconstruction", inactive: "inactif" };
+const HEALTH_FR = { ok: "ok", failed: "défaillant", unknown: "inconnu" };
+const STACK_STATES = ["en marche", "dégradé", "arrêté"];
+const VM_STATES = ["en marche", "en pause", "éteinte", "arrêt en cours", "plantée", "inconnu"];
+// État libvirt (virsh list) → valeur affichée
+function vmStateFr(raw) {
+  const s = String(raw || "").toLowerCase();
+  if (s === "running" || s === "idle" || s === "blocked") return "en marche";
+  if (s === "paused" || s === "pmsuspended") return "en pause";
+  if (s === "shut off") return "éteinte";
+  if (s === "in shutdown") return "arrêt en cours";
+  if (s === "crashed") return "plantée";
+  return "inconnu";
+}
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Relevé avec délai maximal : une source qui se bloque (disque en défaut…) donne `undefined` au lieu de figer la boucle
 function safe(fn, ms = 8000) {
@@ -117,19 +134,48 @@ function buildEntities(ctx, snap) {
   }
   for (const d of snap.disks || []) {
     const k = `d_${d.id}`;
-    sensor(`${k}_health`, `Disque ${d.label} : santé`, `value_json.disks['${d.id}'].health`, { device_class: "enum", options: ["ok", "failed", "unknown"], icon: "mdi:heart-pulse" });
+    sensor(`${k}_health`, `Disque ${d.label} : santé`, `value_json.disks['${d.id}'].health`, { device_class: "enum", options: Object.values(HEALTH_FR), icon: "mdi:heart-pulse" });
     sensor(`${k}_temp`, `Disque ${d.label} : température`, `value_json.disks['${d.id}'].temp`, { device_class: "temperature", unit_of_measurement: "°C", state_class: "measurement", suggested_display_precision: 0 });
   }
   if ((snap.raid || []).length) {
     for (const r of snap.raid) {
       const k = `r_${r.id}`;
-      sensor(`${k}_state`, `RAID ${r.label} : état`, `value_json.raid['${r.id}'].state`, { device_class: "enum", options: ["ok", "degraded", "rebuilding", "inactive"], icon: "mdi:database-sync" });
+      sensor(`${k}_state`, `RAID ${r.label} : état`, `value_json.raid['${r.id}'].state`, { device_class: "enum", options: Object.values(RAID_FR), icon: "mdi:database-sync" });
       sensor(`${k}_progress`, `RAID ${r.label} : progression`, `value_json.raid['${r.id}'].progress`, { unit_of_measurement: "%", state_class: "measurement", icon: "mdi:progress-clock", suggested_display_precision: 1 });
     }
     // device_class « problem » : ON = problème (grappe dégradée ou inactive), OFF = en bonne santé
     add("binary_sensor", "raid_problem", "RAID", {
       value_template: tpl("value_json.raid_problem"), device_class: "problem", payload_on: "ON", payload_off: "OFF",
     });
+  }
+
+  // Stacks Docker / conteneurs autonomes et VMs : état (enum) + On/Off. Avec le contrôle autorisé et un élément commandable : un
+  // interrupteur ; sinon un indicateur « en marche » en lecture seule. Une stack dont certains conteneurs sont arrêtés est « dégradé ».
+  const onOff = (kind, key, k, name, icon, controllable) => {
+    const id = k.slice(k.indexOf("_") + 1);
+    if (ctx.allowControl && controllable) {
+      add("switch", `${k}_switch`, name, {
+        value_template: tpl(`value_json.${key}['${id}'].on`), command_topic: `${ctx.base}/${ctx.nodeId}/cmd/${kind}/${id}`,
+        payload_on: "ON", payload_off: "OFF", state_on: "ON", state_off: "OFF", icon,
+      });
+    } else {
+      add("binary_sensor", `${k}_running`, `${name} : en marche`, {
+        value_template: tpl(`value_json.${key}['${id}'].on`), device_class: "running", payload_on: "ON", payload_off: "OFF",
+      });
+    }
+  };
+  for (const s of snap.stacks || []) {
+    const k = `st_${s.id}`, name = `${s.kind === "container" ? "Conteneur" : "Stack"} ${s.label}`;
+    sensor(`${k}_state`, `${name} : état`, `value_json.stacks['${s.id}'].state`, {
+      device_class: "enum", options: STACK_STATES, icon: s.kind === "container" ? "mdi:docker" : "mdi:layers-triple",
+      json_attributes_topic: tp.state, json_attributes_template: tpl(`value_json.stack_attrs['${s.id}'] | tojson`),
+    });
+    onOff("stack", "stacks", k, name, "mdi:docker", s.controllable);
+  }
+  for (const v of snap.vmList || []) {
+    const k = `vm_${v.id}`, name = `VM ${v.label}`;
+    sensor(`${k}_state`, `${name} : état`, `value_json.vms['${v.id}'].state`, { device_class: "enum", options: VM_STATES, icon: "mdi:monitor" });
+    onOff("vm", "vms", k, name, "mdi:monitor", true);
   }
   return ents.map((e) => ({ ...e, topic: `${ctx.discoveryPrefix}/${e.component}/${ctx.nodeId}/${e.id}/config` }));
 }
@@ -139,11 +185,17 @@ function buildState(snap) {
     net_rx: snap.netRx ?? null, net_tx: snap.netTx ?? null,
     docker_running: snap.docker ?? null, vms_running: snap.vms ?? null,
     updates_system: snap.updatesSystem ?? null, updates_store: snap.updatesStore ?? null,
-    volumes: {}, disks: {}, raid: {},
+    volumes: {}, disks: {}, raid: {}, stacks: {}, stack_attrs: {}, vms: {},
   };
   for (const v of snap.volumes || []) st.volumes[v.id] = { used_pct: v.usedPct ?? null, free_gb: v.freeGb ?? null };
-  for (const d of snap.disks || []) st.disks[d.id] = { health: d.health || "unknown", temp: d.temp ?? null };
-  for (const r of snap.raid || []) st.raid[r.id] = { state: r.state, progress: r.progress ?? null };
+  for (const d of snap.disks || []) st.disks[d.id] = { health: HEALTH_FR[d.health] || "inconnu", temp: d.temp ?? null };
+  for (const r of snap.raid || []) st.raid[r.id] = { state: RAID_FR[r.state] ?? null, progress: r.progress ?? null };
+
+  for (const s of snap.stacks || []) {
+    st.stacks[s.id] = { state: s.state, on: s.state === "arrêté" ? "OFF" : "ON" };
+    st.stack_attrs[s.id] = { containers_running: s.running, containers_total: s.total };
+  }
+  for (const v of snap.vmList || []) st.vms[v.id] = { state: v.state, on: v.state === "en marche" ? "ON" : "OFF" };
   if ((snap.raid || []).length) st.raid_problem = snap.raid.some((r) => r.problem) ? "ON" : "OFF";
   return st;
 }
@@ -178,6 +230,7 @@ function validateInput(input, current) {
   }
   if (i.tls !== undefined) cfg.tls = i.tls === true;
   if (i.tlsInsecure !== undefined) cfg.tlsInsecure = i.tlsInsecure === true;
+  if (i.allowControl !== undefined) cfg.allowControl = i.allowControl === true;
   if (i.baseTopic !== undefined) {
     const t = String(i.baseTopic).trim().replace(/^\/+|\/+$/g, "");
     if (!TOPIC_RE.test(t)) throw new Error("Préfixe des topics invalide (lettres, chiffres, - _ et /)");
@@ -204,9 +257,10 @@ function create(deps) {
   const nodeId = slug(hostName, "-");
 
   let cfg = { ...DEFAULTS };
-  const status = { state: "disabled", lastError: null, connectedAt: null, lastPublishAt: null, entities: 0 };
+  const status = { state: "disabled", lastError: null, connectedAt: null, lastPublishAt: null, entities: 0, lastCommand: null };
   let client = null, reconnectTimer = null, tickTimer = null, backoff = 5000, running = false, busy = false, generation = 0;
   let discoverySent = new Map();
+  let knownRemote = new Set();
   const slow = { disks: { at: 0, data: [], running: false }, updSys: { at: 0, value: null }, updStore: { at: 0, value: null, running: false }, startedAt: Date.now() };
 
   function loadConfig() {
@@ -225,7 +279,7 @@ function create(deps) {
     return { ...rest, hasPassword: !!password, nodeId };
   }
   const ctx = () => ({
-    nodeId, hostName, base: cfg.baseTopic, discoveryPrefix: cfg.discoveryPrefix, version,
+    nodeId, hostName, base: cfg.baseTopic, discoveryPrefix: cfg.discoveryPrefix, version, allowControl: cfg.allowControl,
     url: (() => { try { for (const l of Object.values(os.networkInterfaces())) for (const a of l || []) if (a.family === "IPv4" && !a.internal) return `http://${a.address}`; } catch {} return undefined; })(),
   });
 
@@ -266,9 +320,9 @@ function create(deps) {
     // Les mises à jour et les disques sont rafraîchis en arrière-plan : on n'attend jamais leur fin ici
     if (Date.now() - slow.disks.at > SLOW_DISK_MS) refreshDisks().catch(() => {});
     refreshUpdates().catch(() => {});
-    const [load, mem, temp, net, vols, dockerN, vmsN, mdstat, raidNames] = await Promise.all([
+    const [load, mem, temp, net, vols, stacks, vmList, mdstat, raidNames] = await Promise.all([
       safe(() => h.si?.currentLoad()), safe(() => h.si?.mem()), safe(() => h.si?.cpuTemperature()), safe(() => h.si?.networkStats()),
-      safe(() => h.getVolumesList?.()), safe(() => h.countDocker?.()), safe(() => h.countRunningVms?.()),
+      safe(() => h.getVolumesList?.()), safe(() => h.listStacks?.()), safe(() => h.listVms?.()),
       safe(() => fs.promises.readFile("/proc/mdstat", "utf8")), safe(() => h.raidNames?.()),
     ]);
     const snap = {};
@@ -278,8 +332,25 @@ function create(deps) {
     snap.uptime = Math.floor(os.uptime());
     snap.netRx = Array.isArray(net) && net[0] && net[0].rx_sec != null ? round(net[0].rx_sec / 1e6, 3) : null;
     snap.netTx = Array.isArray(net) && net[0] && net[0].tx_sec != null ? round(net[0].tx_sec / 1e6, 3) : null;
-    snap.docker = typeof dockerN === "number" ? dockerN : null;
-    snap.vms = typeof vmsN === "number" ? vmsN : null;
+    // Stacks Docker (projets Compose) + conteneurs autonomes, et VMs : listes fournies par server.js
+    const usedIds = new Set();
+    const uniq = (base) => { let id = slug(base), n = 2; while (usedIds.has(id)) id = `${slug(base)}_${n++}`; usedIds.add(id); return id; };
+    const refs = { stack: {}, vm: {} };
+    snap.stacks = (Array.isArray(stacks) ? stacks : []).map((s) => {
+      const id = uniq(s.label);
+      if (s.ref) refs.stack[id] = { ref: s.ref, label: s.label }; // une stack hors de Gravity (ref nulle) n'est pas commandable
+      return { id, label: s.label, kind: s.kind, state: s.state, running: s.running, total: s.total, controllable: !!s.ref };
+    });
+    usedIds.clear();
+    snap.vmList = (Array.isArray(vmList) ? vmList : []).map((v) => {
+      const id = uniq(v.name);
+      const stateFr = vmStateFr(v.state);
+      refs.vm[id] = { name: v.name, label: v.name, state: v.state };
+      return { id, label: v.name, state: stateFr };
+    });
+    snap._refs = refs;
+    snap.docker = Array.isArray(stacks) ? stacks.reduce((n, s) => n + s.running, 0) : null;
+    snap.vms = Array.isArray(vmList) ? snap.vmList.filter((v) => v.state === "en marche").length : null;
     snap.updatesSystem = slow.updSys.value;
     snap.updatesStore = slow.updStore.value;
     const seen = new Set();
@@ -301,9 +372,9 @@ function create(deps) {
     for (const [topic, payload] of wanted) {
       if (discoverySent.get(topic) !== payload && c.publish(topic, payload, { retain: true, qos: 1 })) discoverySent.set(topic, payload);
     }
-    // entité disparue (volume démonté, RAID supprimé…) : on la retire de Home Assistant
-    for (const topic of [...discoverySent.keys()]) {
-      if (!wanted.has(topic) && c.publish(topic, "", { retain: true, qos: 1 })) discoverySent.delete(topic);
+    // entité disparue (volume démonté, RAID supprimé, type changé…) : on la retire de Home Assistant
+    for (const topic of new Set([...discoverySent.keys(), ...knownRemote])) {
+      if (!wanted.has(topic) && c.publish(topic, "", { retain: true, qos: 1 })) { discoverySent.delete(topic); knownRemote.delete(topic); }
     }
     status.entities = wanted.size;
   }
@@ -313,11 +384,43 @@ function create(deps) {
     try {
       const c = client;
       const snap = await collect();
+      controlRefs = snap._refs || controlRefs;
       if (gen !== generation || !c.connected) return;
       syncDiscovery(c, snap);
       if (c.publish(topicsOf(ctx()).state, JSON.stringify(buildState(snap)))) status.lastPublishAt = Date.now();
     } catch (e) { status.lastError = explainError(e); }
     finally { busy = false; }
+  }
+
+  // ── Commandes On/Off reçues de Home Assistant (uniquement si « Autoriser le contrôle » est coché) ──
+  let controlRefs = { stack: {}, vm: {} };
+  const lastCmd = new Map(); // anti-rebond par élément
+  async function handleCommand(gen, topic, payload, info) {
+    // Un ordre « retenu » serait rejoué à chaque reconnexion : refusé. Idem hors génération courante ou contrôle désactivé.
+    if (gen !== generation || !cfg.allowControl || (info && info.retain)) return;
+    const m = topic.match(new RegExp(`^${escapeRe(`${cfg.baseTopic}/${nodeId}/cmd/`)}(stack|vm)/([a-z0-9_]+)$`));
+    if (!m) return;
+    const word = payload.toString("utf8").trim().toUpperCase();
+    if (word !== "ON" && word !== "OFF") return;
+    const [, kind, id] = m;
+    const target = controlRefs[kind] && controlRefs[kind][id]; // liste fermée : seuls les éléments connus sont commandables
+    if (!target) return;
+    const key = `${kind}/${id}`, now = Date.now();
+    if (now - (lastCmd.get(key) || 0) < 3000) return;
+    lastCmd.set(key, now);
+    const act = word === "ON" ? "start" : "stop";
+    const what = `${kind === "vm" ? "VM" : "stack"} « ${target.label} » : ${act === "start" ? "démarrage" : "arrêt"}`;
+    console.log("MQTT : ordre reçu — " + what);
+    try {
+      if (kind === "vm") await helpers.vmAction(target.name, act, target.state);
+      else await helpers.stackAction(target.ref, act);
+      status.lastCommand = { at: Date.now(), what, ok: true };
+    } catch (e) {
+      status.lastCommand = { at: Date.now(), what, ok: false, error: String(e && e.message || e).slice(0, 200) };
+      console.error("MQTT : ordre en échec — " + what + " :", status.lastCommand.error);
+    }
+    // l'état est republié peu après, puis de nouveau (les démarrages et arrêts sont progressifs)
+    for (const ms of [3000, 15000]) { const t = setTimeout(() => tick(generation).catch(() => {}), ms); t.unref?.(); }
   }
 
   function scheduleReconnect(ms) {
@@ -366,6 +469,16 @@ function create(deps) {
       status.state = "connected"; status.lastError = null; status.connectedAt = Date.now();
       discoverySent = new Map(); // le broker peut avoir perdu les messages retenus : on republie tout
       c.publish(t.status, "online", { retain: true, qos: 1 });
+      // Entités déjà déclarées (messages retenus) : sert à retirer de Home Assistant celles qui n'existent plus ou qui ont changé de
+      // type (ex. indicateur en lecture seule remplacé par un interrupteur quand le contrôle est autorisé)
+      knownRemote = new Set();
+      const discoveryRe = new RegExp(`^${escapeRe(cfg.discoveryPrefix)}/(sensor|binary_sensor|switch)/${escapeRe(nodeId)}/[^/]+/config$`);
+      c.on("message", (t, p, i) => {
+        if (discoveryRe.test(t)) { if (p.length) knownRemote.add(t); else knownRemote.delete(t); return; }
+        handleCommand(gen, t, p, i).catch(() => {});
+      });
+      c.subscribe(`${cfg.discoveryPrefix}/+/${nodeId}/+/config`);
+      if (cfg.allowControl) c.subscribe(`${cfg.baseTopic}/${nodeId}/cmd/#`);
       tickTimer = setInterval(() => tick(gen).catch(() => {}), cfg.intervalSec * 1000);
       tickTimer.unref?.();
       tick(gen).catch(() => {});
@@ -387,7 +500,7 @@ function create(deps) {
     },
     stop() { running = false; stopClient(true); },
     getConfig() { return publicConfig(); },
-    getStatus() { return { ...status, state: cfg.enabled ? status.state : "disabled", nodeId, intervalSec: cfg.intervalSec }; },
+    getStatus() { return { ...status, state: cfg.enabled ? status.state : "disabled", nodeId, intervalSec: cfg.intervalSec, allowControl: cfg.allowControl }; },
     saveConfig(input) {
       const next = validateInput(input, loadConfig());
       writeConfig(next);
