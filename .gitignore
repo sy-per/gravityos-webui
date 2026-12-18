@@ -3,3 +3,5 @@ node_modules/
 .env
 /etc/gravity/
 sessions.json
+# Identifiants MQTT / Home Assistant : saisis dans l'interface, stockés dans /etc/gravity (hors dépôt)
+mqtt.json

@@ -3960,7 +3960,7 @@ async function ensureDockerFirewall() {
 // Fichiers de /etc/gravity qui contiennent des secrets (identifiants de
 // sauvegarde distante, identifiants de session) : lisibles par root seulement.
 function securePrivateFiles() {
-  for (const f of ["sessions.json", "backup-remotes.json", "backup-tasks.json", "token"]) {
+  for (const f of ["sessions.json", "backup-remotes.json", "backup-tasks.json", "token", "mqtt.json"]) {
     try { fs.chmodSync(`${CFG}/${f}`, 0o600); } catch {}
   }
 }
@@ -5489,12 +5489,16 @@ async function computeStoreAppUpdates() {
   }
   return out;
 }
+async function getStoreAppUpdatesCached(force) {
+  if (force || !storeUpdatesCache.apps || Date.now() - storeUpdatesCache.at > 10 * 60 * 1000) {
+    storeUpdatesCache = { at: Date.now(), apps: await computeStoreAppUpdates() };
+  }
+  return storeUpdatesCache;
+}
 app.get("/api/store/updates", auth, async (req, res) => {
   try {
-    if (req.query.refresh === "1" || !storeUpdatesCache.apps || Date.now() - storeUpdatesCache.at > 10 * 60 * 1000) {
-      storeUpdatesCache = { at: Date.now(), apps: await computeStoreAppUpdates() };
-    }
-    res.json({ checkedAt: storeUpdatesCache.at, apps: storeUpdatesCache.apps.map((a) => ({ ...a, updating: storeUpdating.has(a.id) })) });
+    const cache = await getStoreAppUpdatesCached(req.query.refresh === "1");
+    res.json({ checkedAt: cache.at, apps: cache.apps.map((a) => ({ ...a, updating: storeUpdating.has(a.id) })) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 // Prépare la mise à jour d'une app : nouveau docker-compose.yml (tags + empreintes) calculé, rien n'est encore écrit
@@ -7474,6 +7478,76 @@ app.get("/api/terminal/test", auth, (req,res) => {
   let pty = null; try { pty = require("node-pty"); } catch(e) {}
   res.json({ nodeVersion:process.version, ptyAvailable:!!pty, pid:process.pid });
 });
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  HOME ASSISTANT / MQTT — publication des informations du NAS + découverte automatique
+// ══════════════════════════════════════════════════════════════════════════════
+// Réglages dans Paramètres > Home Assistant ; identifiants stockés dans /etc/gravity/mqtt.json (jamais dans le dépôt,
+// qui est public). Toute la logique est dans ha-mqtt.js / mqtt-lite.js : si ces fichiers manquent ou plantent, le reste de
+// la WebUI continue de fonctionner (les routes répondent alors 503).
+let haMqtt = null;
+try {
+  let haVersion = "";
+  try { haVersion = require("./package.json").version || ""; } catch {}
+  haMqtt = require("./ha-mqtt.js").create({
+    cfgDir: CFG,
+    version: haVersion,
+    helpers: {
+      si,
+      getVolumesList,
+      raidNames: raidNameMap,
+      countDocker: async () => { if (!docker) throw new Error("Docker indisponible"); return (await docker.listContainers()).length; },
+      countRunningVms: async () => {
+        if (isLive()) return null;
+        const raw = await virsh("list --state-running --name");
+        return raw.split("\n").map(l => l.trim()).filter(Boolean).length;
+      },
+      // Disques physiques (hors zram/loop/CD…) et leur état SMART — sans réveiller un disque en veille (-n standby)
+      listDisks: async () => (await lsblkTree())
+        .filter(d => d.type === "disk" && !/^(zram|loop|ram|sr|fd|nbd)/.test(d.name))
+        .map(d => ({ name: d.name, path: d.path || ("/dev/" + d.name), model: (d.model || "").trim() })),
+      diskSmart: async (devPath) => {
+        if (!(await hasSmartctl())) return { health: "unknown", temp: null };
+        let stdout = "";
+        try { ({ stdout } = await execLimited(`smartctl -n standby -H -A -j ${sh(devPath)} 2>/dev/null`, 20000)); }
+        catch (e) { stdout = e.stdout || ""; }
+        let j = null;
+        try { j = JSON.parse(stdout); } catch {}
+        if (!j || j.smart_status === undefined) return /standby/i.test(stdout) ? { standby: true } : { health: "unknown", temp: null };
+        const passed = j.smart_status.passed;
+        return { health: passed === true ? "ok" : passed === false ? "failed" : "unknown", temp: j.temperature?.current > 0 ? j.temperature.current : null }; // 0 = disque virtuel sans capteur
+      },
+      // Lecture seule du cache apt (le « apt-get update » est fait par la tâche planifiée de vérification) : rien de lourd ici
+      countUpgradable: async () => {
+        const { stdout } = await execLimited(`LC_ALL=C apt list --upgradable 2>/dev/null | grep -c '\\[upgradable' || true`, 30000);
+        return parseInt(stdout.trim(), 10) || 0;
+      },
+      countStoreUpdates: async () => (await getStoreAppUpdatesCached(false)).apps.filter(a => a.status === "update").length,
+    },
+  });
+} catch (e) { console.error("Home Assistant / MQTT indisponible (le reste de la WebUI continue) :", e.message); }
+const haUnavailable = (res) => res.status(503).json({ error: "Le module Home Assistant (MQTT) n'a pas pu être chargé sur ce système." });
+app.get("/api/mqtt", auth, (req, res) => {
+  if (!haMqtt) return haUnavailable(res);
+  res.json({ config: haMqtt.getConfig(), status: haMqtt.getStatus() });
+});
+app.put("/api/mqtt", auth, (req, res) => {
+  if (!haMqtt) return haUnavailable(res);
+  try { res.json({ config: haMqtt.saveConfig(req.body), status: haMqtt.getStatus() }); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+app.post("/api/mqtt/test", auth, async (req, res) => {
+  if (!haMqtt) return haUnavailable(res);
+  try { res.json(await haMqtt.testConnection(req.body)); }
+  catch { res.json({ ok: false, message: "Test impossible" }); }
+});
+app.post("/api/mqtt/refresh", auth, async (req, res) => {
+  if (!haMqtt) return haUnavailable(res);
+  try { res.json({ ok: await haMqtt.refreshNow(), status: haMqtt.getStatus() }); }
+  catch { res.json({ ok: false, status: haMqtt.getStatus() }); }
+});
+// Démarrage différé : on laisse le serveur finir de démarrer avant de relever les disques, Docker, etc.
+if (haMqtt) setTimeout(() => { try { haMqtt.start(); } catch (e) { console.error("Démarrage MQTT :", e.message); } }, 8000).unref();
 
 // La WebUI n'écoute qu'en boucle locale : seule la porte nginx (port 80)
 // est exposée, ce qui garantit que le réglage "Accès externe" ne peut pas
