@@ -5419,6 +5419,9 @@ function newerTags(current, tags) {
     const v = parseVersionTag(t);
     if (!v || v.prefix !== cur.prefix || v.suffix !== cur.suffix || v.nums.length !== cur.nums.length) continue;
     if (cmpVersionNums(v.nums, cur.nums) <= 0) continue;
+    // Un tag daté (ex. "2021.12.16" chez LinuxServer) n'est pas une version plus récente que "10.11.11" : on ne
+    // compare jamais une version calendaire (premier nombre = année) à une version classique.
+    if ((v.nums[0] >= 1900) !== (cur.nums[0] >= 1900)) continue;
     // "majeure" = le premier chiffre augmente ; en 0.x (ex. Frigate 0.17 → 0.18) c'est le deuxième qui casse la compatibilité
     found.set(t, { tag: t, nums: v.nums, major: v.nums[0] > cur.nums[0] || (cur.nums[0] === 0 && (v.nums[1] || 0) > (cur.nums[1] || 0)) });
   }
